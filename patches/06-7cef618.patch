@@ -1,0 +1,360 @@
+From 7cef618ad1b6ce0aeb29695e4771318d24819ca8 Mon Sep 17 00:00:00 2001
+From: YFmika-dot <326112643+YFmika-dot@users.noreply.github.com>
+Date: Sat, 28 Nov 2026 01:51:05 +0800
+Subject: [PATCH] feat: persistent local avatar encounters and witnessed
+ interactions
+
+---
+ src/Game/AI/gameplay.js                  |  3 +-
+ src/Game/GameUI/DivineEncounterPanel.jsx | 74 +++++++++++++++++++
+ src/Game/Map/DivineAvatarLayer.jsx       | 14 ++--
+ src/runtime/divineAvatar.js              |  2 +-
+ src/runtime/divineEncounter.js           | 90 ++++++++++++++++++++++++
+ src/runtime/divineEncounter.test.js      | 42 +++++++++++
+ src/runtime/divineExecution.js           |  5 +-
+ 7 files changed, 221 insertions(+), 9 deletions(-)
+ create mode 100644 src/Game/GameUI/DivineEncounterPanel.jsx
+ create mode 100644 src/runtime/divineEncounter.js
+ create mode 100644 src/runtime/divineEncounter.test.js
+
+diff --git a/src/Game/AI/gameplay.js b/src/Game/AI/gameplay.js
+index 6b52428..7765503 100644
+--- a/src/Game/AI/gameplay.js
++++ b/src/Game/AI/gameplay.js
+@@ -528,6 +528,7 @@ import { buildOpenInstitutionalMandatesBlock, consumeEventInstitutionMandates }
+ import { isDivinePlayer, DIVINE_PLAYER_RULE } from "../../runtime/divinePlayer.js";
+ import { livingClock,gameMinute,advanceLivingWorld,lifeContext,applyLifeUpdates,LIFE_RULES,CITY_RULES,cityContext,applyCityObservation,livingCityKey,chooseFeedLocality,livingFeedPosts } from "../../runtime/livingWorld.js";
+ import { advanceIslandDiscovery,discoveryPrompt,discoveryPublicEvidence } from "../../runtime/divineDiscovery.js";
++import { encounterPrompt } from "../../runtime/divineEncounter.js";
+ import { advanceDivineExecution,divineExecutionPrompt } from "../../runtime/divineExecution.js";
+ import { advanceDivineSociety,societyPrompt } from "../../runtime/divineSociety.js";
+ import { divinePrompt } from "../../runtime/divineWorld.js";
+@@ -16875,7 +16876,7 @@ const runJumpSegments = async ({ context, onEvents, onProgress, signal, state })
+   // the changes made in the round this skip starts from. Once, because the round
+   // moves on when the skip lands — and again after a rollback, because the skip
+   // that heard them no longer happened. Empty when nobody touched the world.
+-  const gmChangeNarration = [renderGmChangeNarration(gmChangesForRound(bundle.world, bundle.game?.round)), divinePrompt(bundle.world?.divineWorld, bundle.game?.gameDate || bundle.game?.startDate, { omniscient: true }),societyPrompt(bundle.world),discoveryPrompt(bundle.world),divineExecutionPrompt(bundle.world,bundle.game?.gameDate||bundle.game?.startDate),isDivinePlayer(bundle.game)?DIVINE_PLAYER_RULE:""].filter(Boolean).join("\n\n");
++  const gmChangeNarration = [renderGmChangeNarration(gmChangesForRound(bundle.world, bundle.game?.round)), divinePrompt(bundle.world?.divineWorld, bundle.game?.gameDate || bundle.game?.startDate, { omniscient: true }),societyPrompt(bundle.world),discoveryPrompt(bundle.world),encounterPrompt(bundle.world,bundle.game),divineExecutionPrompt(bundle.world,bundle.game?.gameDate||bundle.game?.startDate),isDivinePlayer(bundle.game)?DIVINE_PLAYER_RULE:""].filter(Boolean).join("\n\n");
+ 
+   // Whether this skip is the folded one (see "The folded time skip" above):
+   // every skip starts folded, carrying what fits under the session's ceiling
+diff --git a/src/Game/GameUI/DivineEncounterPanel.jsx b/src/Game/GameUI/DivineEncounterPanel.jsx
+new file mode 100644
+index 0000000..e95efd7
+--- /dev/null
++++ b/src/Game/GameUI/DivineEncounterPanel.jsx
+@@ -0,0 +1,74 @@
++import React,{useState,useRef,useEffect} from "react";
++import {useRuntimeState} from "../../runtime/useRuntimeState.js";
++import {readWorldState,readGameData,mutateWorldState} from "../../runtime/gameState.js";
++import {getLibraryState} from "../../runtime/library.js";
++import {loadRegionCatalog} from "../../runtime/assets.js";
++import {toCountryName} from "../../runtime/ownerNames.js";
++import {getWorldPlaceIndex} from "../../runtime/placeSearch.js";
++import {isSimulationBusy} from "../AI/simulationStatus.js";
++import {callAI} from "../AI/main.jsx";
++import {currentEncounter,encounterContext,applyEncounter,interactionContext,applyInteraction,ENCOUNTER_RULES,INTERACTION_RULES} from "../../runtime/divineEncounter.js";
++import {gameMinute} from "../../runtime/livingWorld.js";
++const field={background:"#1d2534",border:"1px solid #665d85",color:"#eee",borderRadius:5,padding:7,fontSize:13,boxSizing:"border-box"};
++const btn={...field,cursor:"pointer"};
++const asJson=x=>JSON.parse(String(typeof x==="string"?x:x?.rawText||"").trim().replace(/^\x60\x60\x60(?:json)?\s*/i,"").replace(/\s*\x60\x60\x60$/,""));
++const avatarKey=a=>JSON.stringify([a?.coordinates,a?.minute,a?.arrivalId]);
++async function geography(w,map){
++ const a=w.divineExecution.avatar,point=a.coordinates;
++ if(a.assetId)return {locality:a.location,country:a.country||"",terrainHint:"已存在的神造地理实体，依实际人口记录"};
++ let country=toCountryName(a.country)||a.country||"",locality=a.location;
++ if(!country){
++  const rows=(await loadRegionCatalog().catch(()=>[])).filter(r=>String(r.name||"").toLowerCase()===String(a.location).toLowerCase());
++  if(rows.length===1)country=toCountryName(rows[0].country||rows[0].countryCode)||rows[0].country||"";
++ }
++ const nearest=(getWorldPlaceIndex().cities||[]).map(c=>({c,km:Math.hypot((c.lat-point.lat)*111,(c.lng-point.lng)*111*Math.cos(point.lat*Math.PI/180))})).sort((a,b)=>a.km-b.km)[0];
++ if(nearest?.km<3&&country)locality=nearest.c.name;
++ return {country,locality,terrainHint:nearest?"最近地图城市 "+nearest.c.name+" 距离约 "+nearest.km.toFixed(1)+" 公里；按玩家真实坐标和周围地形模拟。":"按玩家真实坐标模拟，未知地理细节使用保守描述。"};
++}
++export default function DivineEncounterPanel({map,onClose}){
++ const w=useRuntimeState("world")||{},g=useRuntimeState("game")||{},a=w.divineExecution?.avatar;
++ const scene=currentEncounter(w,g);
++ const [mode,setMode]=useState("action"),[target,setTarget]=useState(""),[input,setInput]=useState(""),[busy,setBusy]=useState(false),[error,setError]=useState("");
++ const lock=useRef(false),auto=useRef("");
++ const run=async kind=>{
++  if(lock.current)return;
++  lock.current=true;setBusy(true);setError("");
++  try{
++   if(isSimulationBusy())throw Error("请在回合结束后操作");
++   const gid=getLibraryState().activeGameId,[world,game]=await Promise.all([readWorldState({force:true}),readGameData({force:true})]);
++   const old=avatarKey(world.divineExecution?.avatar);
++   let ctx,payload;
++   if(kind==="observe"){
++    ctx=encounterContext(world,game,await geography(world,map));
++    payload=asJson(await callAI(ENCOUNTER_RULES+"\n"+JSON.stringify(ctx),[{role:"user",parts:[{text:"观察当前附近环境和人物。"}]}],{languageMode:"none",maxTokens:8500,logLabel:"现场观察"}));
++   }else{
++    ctx=interactionContext(world,game,mode==="talk"?target:"",mode);
++    payload=asJson(await callAI(INTERACTION_RULES+"\n"+JSON.stringify(ctx),[{role:"user",parts:[{text:input.trim()}]}],{languageMode:"none",maxTokens:3500,logLabel:"现场互动"}));
++   }
++   const latest=await readGameData({force:true});
++   if(gid!==getLibraryState().activeGameId||latest.round!==game.round||gameMinute(latest)!==gameMinute(game)||isSimulationBusy())throw Error("世界已改变，请重新观察");
++   await mutateWorldState(x=>{
++    if(avatarKey(x.divineExecution?.avatar)!==old)throw Error("化身位置已改变");
++    return kind==="observe"?applyEncounter(x,game,ctx,payload):applyInteraction(x,game,ctx,input.trim(),payload);
++   });
++   if(kind==="action")setInput("");
++  }catch(e){setError(e.message)}finally{lock.current=false;setBusy(false)}
++ };
++ useEffect(()=>{const k=avatarKey(a)+":"+g.round;if(a?.coordinates&&g.round&&!scene?.current&&auto.current!==k){auto.current=k;void run("observe")}},[a?.coordinates?.lat,a?.coordinates?.lng,a?.arrivalId,g.round,scene?.current]);
++ useEffect(()=>{if(target&&!scene?.people.some(p=>p.id===target))setTarget("")},[scene,target]);
++ return <section data-divine-encounter="true" onClick={e=>e.stopPropagation()} style={{position:"absolute",right:15,top:90,bottom:90,width:"min(420px, calc(100% - 30px))",zIndex:35,background:"#111b29f5",color:"#eee",border:"1px solid #796f9a",borderRadius:10,boxShadow:"0 4px 20px #0009",padding:12,overflowY:"auto",display:"flex",flexDirection:"column",gap:9,fontSize:13,pointerEvents:"auto"}}>
++ <div style={{display:"flex",justifyContent:"space-between",alignItems:"center"}}><strong>✦ 化身现场 · {a?.location}</strong><button style={btn} onClick={onClose}>关闭</button></div>
++ <small>{g.gameDate} {String(Math.floor((g.minuteOfDay||0)/60)).padStart(2,"0")}:{String((g.minuteOfDay||0)%60).padStart(2,"0")} · 周围约100米</small>
++ <button style={btn} disabled={busy} onClick={()=>run("observe")}>{busy?"正在模拟现场…":"观察附近"}</button>
++ {error&&<small role="alert" style={{color:"#ffb5b5"}}>{error}</small>}
++ {scene&&<><div style={{whiteSpace:"pre-wrap",lineHeight:1.6}}>{scene.environment}</div>
++ <strong>在场人物（{scene.people.length}）{scene.current?"":" · 待刷新"}</strong>
++ {scene.people.map(p=><div key={p.id} style={{border:"1px solid #3b465c",borderRadius:6,padding:8}}><b>{p.name}</b> · {p.direction} {Math.round(p.distanceM)}米<div>{p.appearance}</div><div>{p.activity}</div>{p.noticed&&<details><summary>目击记录</summary><small>{p.noticed}</small></details>}<button style={{...btn,display:"block",marginTop:5}} disabled={busy||!scene.current} onClick={()=>{setMode("talk");setTarget(p.id)}}>与此人交谈</button></div>)}
++ {scene.current&&<><div style={{display:"flex",gap:5}}><button style={btn} onClick={()=>{setMode("action");setTarget("")}}>现场行动</button><button style={btn} disabled={!scene.people.length} onClick={()=>{setMode("talk");setTarget(target||scene.people[0]?.id||"")}}>面对面交谈</button></div>
++ {mode==="talk"&&<select style={field} value={target} onChange={e=>setTarget(e.target.value)}><option value="">选择人物</option>{scene.people.map(p=><option key={p.id} value={p.id}>{p.name}</option>)}</select>}
++ <textarea style={field} rows={3} value={input} onChange={e=>setInput(e.target.value)} placeholder={mode==="talk"?"你对这个人说什么？":"描述你此刻的动作或行为"}/>
++ <button style={btn} disabled={busy||!input.trim()||mode==="talk"&&!target} onClick={()=>run("action")}>执行{mode==="talk"?"交谈":"行动"}</button></>}
++ {scene.history.length>0&&<><strong>现场经历</strong>{scene.history.slice(-10).map((h,i)=><div key={i} style={{borderTop:"1px solid #41475a",paddingTop:7}}><small>你：{h.input}</small><p style={{whiteSpace:"pre-wrap",lineHeight:1.6}}>{h.narrative}</p></div>)}</>}
++ </>}
++ </section>;
++}
+diff --git a/src/Game/Map/DivineAvatarLayer.jsx b/src/Game/Map/DivineAvatarLayer.jsx
+index 6ad898e..d35a5eb 100644
+--- a/src/Game/Map/DivineAvatarLayer.jsx
++++ b/src/Game/Map/DivineAvatarLayer.jsx
+@@ -1,3 +1,4 @@
++import DivineEncounterPanel from "../GameUI/DivineEncounterPanel.jsx";
+ import React,{useEffect,useState,useRef} from "react";
+ import {Marker,useMap} from "react-map-gl/maplibre";
+ import {useRuntimeState} from "../../runtime/useRuntimeState.js";
+@@ -16,9 +17,10 @@ export default function DivineAvatarLayer(){
+  const {current:map}=useMap();
+  const [picking,setPicking]=useState(false),[candidate,setCandidate]=useState(null),[busy,setBusy]=useState(false),[error,setError]=useState("");
+  const lock=useRef(false);
++ const [showScene,setShowScene]=useState(false),[manifest,setManifest]=useState(false);
+  const focus=()=>{if(avatar?.coordinates&&map)map.flyTo({center:[avatar.coordinates.lng,avatar.coordinates.lat],zoom:Math.max(8,map.getZoom()),duration:900})};
+  useEffect(()=>{window.addEventListener("oh:focus-divine-avatar",focus);return()=>window.removeEventListener("oh:focus-divine-avatar",focus)},[map,avatar]);
+- useEffect(()=>{const reset=()=>{setPicking(false);setCandidate(null);setError("")};window.addEventListener("oh:active-game-changed",reset);return()=>window.removeEventListener("oh:active-game-changed",reset)},[]);
++ useEffect(()=>{const reset=()=>{setPicking(false);setCandidate(null);setError("");setShowScene(false)};window.addEventListener("oh:active-game-changed",reset);return()=>window.removeEventListener("oh:active-game-changed",reset)},[]);
+  useEffect(()=>{
+   if(!map||!picking)return;
+   const canvas=map.getCanvas(),old=canvas.style.cursor;canvas.style.cursor="crosshair";
+@@ -28,7 +30,7 @@ export default function DivineAvatarLayer(){
+    const hits=layers.length?map.queryRenderedFeatures(e.point,{layers}):[];
+    const prop=hits.find(f=>f.layer.id==="divine-island-fill")?.properties||hits[0]?.properties||{};
+    const name=prop.name||prop.NAME_1||prop.NAME||avatarPointLabel(point);
+-   setCandidate({location:String(name),coordinates:point});setPicking(false);setError("");
++   setCandidate({location:String(name),coordinates:point,country:String(prop.owner||prop.COUNTRY||prop.GID_0||"")});setPicking(false);setError("");
+   };
+   map.once("click",pick);return()=>{map.off("click",pick);canvas.style.cursor=old};
+  },[map,picking]);
+@@ -39,8 +41,8 @@ export default function DivineAvatarLayer(){
+    const gid=getLibraryState().activeGameId,g=await readGameData({force:true});
+    if(!isDivinePlayer(g)||gid!==getLibraryState().activeGameId||isSimulationBusy())throw Error("请在神明存档中移动");
+    const clock={date:g.gameDate||g.startDate,round:g.round||1,minuteOfDay:g.minuteOfDay||0};
+-   const p=candidate;await mutateWorldState(w=>applyDivinePlan(w,{location:p.location,visibility:"secret",operations:[{op:"avatar.move",...p,fact:"玩家化身瞬间移动至"+p.location}]},clock,crypto.randomUUID(),"地图选点降临"));
+-   setCandidate(null);if(map)map.flyTo({center:[p.coordinates.lng,p.coordinates.lat],zoom:Math.max(8,map.getZoom()),duration:700});
++   const p=candidate;await mutateWorldState(w=>applyDivinePlan(w,{location:p.location,visibility:"secret",operations:[{op:"avatar.move",...p,arrivalVisibility:manifest?"manifested":"ordinary",fact:"玩家化身瞬间移动至"+p.location}]},clock,crypto.randomUUID(),"地图选点降临"));
++   setCandidate(null);setShowScene(true);if(map)map.flyTo({center:[p.coordinates.lng,p.coordinates.lat],zoom:Math.max(8,map.getZoom()),duration:700});
+   }catch(e){setError(e.message)}finally{lock.current=false;setBusy(false)}
+  };
+  if(!enabled||!divine)return null;
+@@ -52,8 +54,10 @@ export default function DivineAvatarLayer(){
+  {avatar?.coordinates&&<small>{avatar.coordinates.lat.toFixed(4)}°, {avatar.coordinates.lng.toFixed(4)}°</small>}
+  <div style={{display:"flex",gap:5,flexWrap:"wrap"}}><button style={btn} disabled={busy} onClick={()=>{setPicking(!picking);setCandidate(null)}}>{picking?"取消选点":"选择降临地点"}</button>{avatar?.coordinates&&<button style={btn} onClick={focus}>定位自己</button>}</div>
+  {picking&&<small>点击地图上的任意地点</small>}
+- {candidate&&<><span>目的地：{candidate.location}</span><div style={{display:"flex",gap:5}}><button style={btn} disabled={busy} onClick={move}>确认降临</button><button style={btn} disabled={busy} onClick={()=>setCandidate(null)}>取消</button></div></>}
++ {candidate&&<><span>目的地：{candidate.location}</span><label><input type="checkbox" checked={manifest} onChange={e=>setManifest(e.target.checked)}/>当众显形</label><div style={{display:"flex",gap:5}}><button style={btn} disabled={busy} onClick={move}>确认降临</button><button style={btn} disabled={busy} onClick={()=>setCandidate(null)}>取消</button></div></>}
++ {avatar?.coordinates&&<button style={btn} onClick={()=>setShowScene(v=>!v)}>{showScene?"收起现场":"查看附近与互动"}</button>}
+  {error&&<small style={{color:"#ffb4b4"}}>{error}</small>}
+  </div>
++ {showScene&&avatar?.coordinates&&<DivineEncounterPanel map={map} onClose={()=>setShowScene(false)}/>}
+  </>;
+ }
+diff --git a/src/runtime/divineAvatar.js b/src/runtime/divineAvatar.js
+index b730345..25a830a 100644
+--- a/src/runtime/divineAvatar.js
++++ b/src/runtime/divineAvatar.js
+@@ -12,7 +12,7 @@ export function moveAvatar(previous,operation,assets,clock){
+  const coordinates=operation.coordinates||asset?.coordinates;
+  const point=coordinates?avatarCoordinates(coordinates):null;
+  const minute=gameDateDayNumber(clock.date)*1440+(Number(clock.minuteOfDay)||0);
+- const entry={location,coordinates:point,date:clock.date,minute,round:clock.round||1,assetId:asset?.id||"",mode:"embodied"};
++ const entry={location,coordinates:point,date:clock.date,minute,round:clock.round||1,assetId:asset?.id||"",country:clean(operation.country),arrivalVisibility:operation.arrivalVisibility==="manifested"?"manifested":"ordinary",arrivalId:operation.arrivalId||"",mode:"embodied"};
+  return {...entry,history:[...(Array.isArray(previous?.history)?previous.history:[]),entry].slice(-100)};
+ }
+ export function avatarPositionLabel(a){
+diff --git a/src/runtime/divineEncounter.js b/src/runtime/divineEncounter.js
+new file mode 100644
+index 0000000..3cc99a4
+--- /dev/null
++++ b/src/runtime/divineEncounter.js
+@@ -0,0 +1,90 @@
++import {divineKnowledge} from "./divineWorld.js";
++import {normalizeSociety,upsertSocietyActor,actorKnowledge,appendActorConversation} from "./divineSociety.js";
++import {gameMinute,livingCityKey,normalizeLivingWorld,compressActor,PERSONHOOD_FIELDS} from "./livingWorld.js";
++import {isGameDate} from "./gameDates.js";
++const arr=x=>Array.isArray(x)?x:[];
++const str=(x,n=1200)=>String(x??"").trim().slice(0,n);
++const finite=x=>typeof x==="number"&&Number.isFinite(x);
++export function normalizeEncounters(raw){
++ return {sites:arr(raw?.sites).filter(s=>s?.id&&s.coordinates).slice(-60).map(s=>({...s,people:arr(s.people).slice(0,12),history:arr(s.history).slice(-40)}))};
++}
++export function encounterKey(a){
++ const p=a?.coordinates;if(!p||!finite(p.lat)||!finite(p.lng))return "";
++ return "site:"+p.lat.toFixed(3)+":"+p.lng.toFixed(3);
++}
++export function currentEncounter(w,g){
++ const a=w?.divineExecution?.avatar,key=encounterKey(a);
++ const site=normalizeEncounters(w?.divineExecution?.encounters).sites.find(s=>s.id===key);
++ if(!site)return null;
++ return {...site,current:site.minute===gameMinute(g)&&site.arrival===a.minute&&site.round===g.round&&site.coordinates.lat===a.coordinates.lat&&site.coordinates.lng===a.coordinates.lng&&site.arrivalId===(a.arrivalId||"")};
++}
++const updateSite=(w,site)=>({...w,divineExecution:{...w.divineExecution,encounters:{sites:[...normalizeEncounters(w.divineExecution.encounters).sites.filter(s=>s.id!==site.id),site].slice(-60)}}});
++const getActor=(w,id)=>normalizeSociety(w.divineSociety).actors.find(a=>a.id===id);
++const localActor=(a)=>({id:a.id,name:a.name,birthDate:a.birthDate,handle:a.handle,profile:a.profile,personhood:a.personhood,activity:a.activity,memories:a.memories.slice(-4)});
++export function encounterContext(w,g,geo={}){
++ const avatar=w?.divineExecution?.avatar,key=encounterKey(avatar);if(!key)throw Error("请先选择化身降临地点");
++ const site=currentEncounter(w,g),asset=w.divineExecution.assets?.find(a=>a.id===avatar.assetId);
++ const country=str(geo.country||avatar.country||site?.country||"",120);
++ const location=str(geo.locality||site?.locality||avatar.location,180);
++ const emptyIsland=Boolean(asset?.geometry&&arr(asset.properties).some(p=>/无人岛|uninhabited/i.test(p))&&!normalizeSociety(w.divineSociety).actors.some(a=>a.kind==="person"&&a.status==="active"&&a.location===asset.name));
++ const publicEvidence=divineKnowledge(w.divineWorld,"",g.gameDate).slice(-8);
++ const ids=new Set([...(site?.people||[]).map(p=>p.id),...arr(site?.residentIds)]);
++ const active=normalizeSociety(w.divineSociety).actors;
++ const archive=normalizeLivingWorld(w.livingWorld).archive;
++ const local=[...active,...archive].filter(a=>a.kind==="person"&&a.status==="active"&&(ids.has(a.id)||country&&a.cityId===livingCityKey(location,country))).slice(0,14);
++ return {key,location,country,coordinates:avatar.coordinates,date:g.gameDate,minute:gameMinute(g),minuteOfDay:g.minuteOfDay||0,round:g.round,appearance:str(w.divineWorld?.avatar)||"外观尚未指定的普通可见来访者",arrival:avatar.arrivalVisibility==="manifested"&&avatar.minute===gameMinute(g)&&!site?.current?"当众显形；仅有实际视线的人可能看到瞬间出现":"普通可见的来访者；到达过程未向旁人展示",emptyIsland,publicEvidence,terrainHint:geo.terrainHint||"",previous:site?{environment:site.environment,people:site.people,minute:site.minute,revision:site.revision}:null,knownPeople:local.map(a=>({...localActor(a),knowledge:actorKnowledge(w,a,g.gameDate).slice(-4)}))};
++}
++export const ENCOUNTER_RULES=`你模拟玩家所在的具体地点和附近人物，使用游戏时间、坐标、地理提示、既有人物档案和可知信息。范围为玩家周围约100米。按实际地点密度选择0至8个在场人；荒野、无人岛、海上可以没有人。尊重时代、地形、当地时间与社会习惯，避免把行政区中心当作玩家的位置。若地理细节未知，使用合理但保守的模拟细节。已有角色只有在时间、位置、职业和活动合理时才出场；不要把远方角色搬到这里。生成真实独立人物和生活档案，而非围绕玩家出现的配角。玩家是可见来访者；除非明确当众显形且某人具有视线，否则人们只会看见普通在场的人，身份仅依其证据判断。不要替玩家行动、发言、思考、感受。返回纯JSON：{"environment":"可感知的地形、光线、声音、现场活动","people":[{"id":"已有ID或空字符串","name":"","handle":"","birthDate":"YYYY-MM-DD","profile":{"biography":"","occupation":"","personality":"","values":"","beliefs":"","interests":"","goals":"","speech":""},"personhood":{"past":"","family_bonds":"","habits":"","ultimate_goal":"","long_term_goals":"","near_term_goals":"","relationships":"","speech_style":""},"appearance":"可见外表","activity":"当前可见活动","distanceM":10,"direction":"方向","noticed":"实际看到的来访者表现，没注意则空字符串"}]}。没有人物时返回空数组。对于明确无人岛，必须空数组。每个新人物有真实生活经历、独立目标和年龄。勿把私人经历放进可见环境。 `;
++export function applyEncounter(w,g,context,payload){
++ const avatar=w.divineExecution?.avatar;if(encounterKey(avatar)!==context.key||gameMinute(g)!==context.minute)throw Error("现场已改变");
++ if(!str(payload?.environment)||!Array.isArray(payload.people)||payload.people.length>8||context.emptyIsland&&payload.people.length)throw Error("现场观察格式有误");
++ const old=currentEncounter(w,g);if((old?.revision||0)!==(context.previous?.revision||0))throw Error("现场观察已更新");
++ const allowed=new Map(context.knownPeople.map(p=>[p.id,p])),seen=new Set(),people=[];
++ let next=w,lw=normalizeLivingWorld(w.livingWorld);
++ for(const p of payload.people){
++  const distance=p.distanceM;if(!finite(distance)||distance<0||distance>100||!str(p.appearance)||!str(p.activity))throw Error("人物现场数据无效");
++  const existing=p.id?(getActor(next,p.id)||lw.archive.find(a=>a.id===p.id)):null;
++  if(p.id&&(!existing||!allowed.has(p.id)))throw Error("人物不属于此地点候选");
++  const handle=str(p.handle,40).replace(/^@/,"");
++  if(!existing&&(!str(p.name)||!handle||!str(p.profile?.biography)||!str(p.profile?.occupation)||!isGameDate(p.birthDate)||p.birthDate>g.gameDate))throw Error("新人物需要完整身份");
++  if(!existing&&[...normalizeSociety(next.divineSociety).actors,...lw.archive].some(a=>a.handle&&a.handle===handle&&a.location===context.location))throw Error("已有居民请使用原ID");
++  const id=existing?.id||"resident:"+crypto.randomUUID();if(seen.has(id))throw Error("重复人物");seen.add(id);
++  lw.archive=lw.archive.filter(a=>a.id!==id);
++  const noticed=str(p.noticed,500);
++  const prior=old?.people?.find(x=>x.id===id);
++  const freshNotice=noticed&&(!old?.current||prior?.noticed!==noticed);
++  const mem=freshNotice?[{date:g.gameDate,minute:context.minute,kind:"encounter",text:"在"+context.location+"亲眼观察："+noticed,salience:context.arrival.startsWith("当众")?7:3,credibility:1}]:[];
++  const actor=compressActor({...existing,id,kind:"person",name:existing?.name||str(p.name,120),handle:existing?.handle||handle,location:context.location,country:existing?.country||context.country,cityId:existing?.cityId||livingCityKey(context.location,context.country),birthDate:existing?.birthDate||p.birthDate,profile:existing?.profile||p.profile,personhood:existing?.personhood||Object.fromEntries(PERSONHOOD_FIELDS.map(k=>[k,str(p.personhood?.[k],1000)])),activity:str(p.activity),status:"active",importance:existing?.importance||0,firstSeenRound:existing?.firstSeenRound||g.round,lastSeenRound:g.round,lastUpdate:g.gameDate,memories:[...arr(existing?.memories),...mem]},context.minute);
++  next=upsertSocietyActor(next,actor);people.push({id,name:actor.name,appearance:str(p.appearance,500),activity:str(p.activity,500),distanceM:distance,direction:str(p.direction,30),noticed});
++ }
++ const site={id:context.key,coordinates:context.coordinates,location:avatar.location,locality:context.location,country:context.country,arrival:avatar.minute,arrivalId:avatar.arrivalId||"",revision:(old?.revision||0)+1,round:g.round,minute:context.minute,environment:str(payload.environment,4000),people,residentIds:[...new Set([...arr(old?.residentIds),...people.map(p=>p.id)])].slice(-30),history:arr(old?.history)};
++ return updateSite({...next,livingWorld:lw},site);
++}
++export function interactionContext(w,g,targetId,mode){
++ const s=currentEncounter(w,g);if(!s?.current)throw Error("请先观察当前现场");
++ if(targetId&&!s.people.some(p=>p.id===targetId))throw Error("目标人物已离开现场");
++ if(mode==="talk"&&!targetId)throw Error("请选择交谈对象");
++ return {siteId:s.id,minute:s.minute,round:s.round,arrival:s.arrival,location:s.locality,environment:s.environment,people:s.people.map(p=>{const a=getActor(w,p.id);return {...p,profile:a?.profile,personhood:a?.personhood,memories:a?.memories.slice(-8),conversation:a?.conversation.slice(-8),knowledge:a?actorKnowledge(w,a,g.gameDate).slice(-6):[]}}),history:s.history.slice(-6),revision:s.revision, targetId,mode};
++}
++export const INTERACTION_RULES=`模拟当前现场的自然互动。每个人仅使用自己能感知、听到和实际知道的信息，依性格、语言习惯、生活目标及环境独立行动。玩家输入是唯一主动行为；禁止替玩家增加动作、话语、想法或感受。交谈模式中输入是对指定对象说的话，其他人仅在距离、音量、视线合理时注意。行动模式中按玩家描述产生可观察结果；持久造物、法律与大规模神迹由神谕执行器负责，此处只模拟现场互动。私人心理和档案留在角色侧，正文第二人称限知。人物可以拒绝、离开、求助、质疑、好奇、保持原有活动。返回纯JSON {"narrative":"玩家可感知的现场回应，不代写玩家","reactions":[{"id":"现场已有ID","observed":"此人实际获得的感官证据或听到的话","reply":"此人实际说出口的话，若未说则空","activity":"可见的新活动","leaves":false,"salience":3}]}。仅返回实际反应者，所有ID必须来自现场。每个人最多一项。若无人，reactions为空。不要自动授予对玩家身份或能力的全知。 `;
++export function applyInteraction(w,g,context,input,payload){
++ const s=currentEncounter(w,g);if(!s?.current||s.id!==context.siteId||s.arrival!==context.arrival||s.minute!==context.minute||s.round!==context.round||s.revision!==context.revision)throw Error("现场已改变，请重新观察");
++ if(!str(input)||!str(payload?.narrative)||!Array.isArray(payload.reactions)||payload.reactions.length>s.people.length)throw Error("互动结果无效");
++ const present=new Set(s.people.map(p=>p.id)),seen=new Set();let next=w;
++ for(const r of payload.reactions){if(!present.has(r.id)||seen.has(r.id)||(!str(r.observed)&&!str(r.reply)&&!str(r.activity)))throw Error("互动包含无效人物");seen.add(r.id);}
++ for(const r of payload.reactions){
++  const a=getActor(next,r.id);if(!a||a.status!=="active")throw Error("人物已经离开");
++  const direct=context.mode==="talk"&&r.id===context.targetId;
++  if(direct&&str(r.reply))next=appendActorConversation(next,a.id,g.gameDate,input,str(r.reply,1800));
++  const latest=getActor(next,a.id),observed=str(r.observed,800);
++  next=upsertSocietyActor(next,compressActor({...latest,importance:Math.max(latest.importance,direct?1:0),lastSeenRound:g.round,activity:str(r.activity)||latest.activity,memories:[...latest.memories,...(observed?[{date:g.gameDate,minute:s.minute,kind:"encounter",text:"现场所见所闻："+observed,salience:Math.max(1,Math.min(10,Number(r.salience)||3)),credibility:1}]:[])]},s.minute));
++ }
++ const reactions=payload.reactions.map(r=>({id:r.id,name:s.people.find(p=>p.id===r.id)?.name,observed:str(r.observed,800),reply:str(r.reply,1800),activity:str(r.activity),leaves:r.leaves===true}));
++ const people=s.people.filter(p=>!reactions.some(r=>r.id===p.id&&r.leaves)).map(p=>{const r=reactions.find(x=>x.id===p.id);return r?{...p,activity:r.activity||p.activity,noticed:r.observed||p.noticed}:p});
++ return updateSite(next,{...s,revision:(s.revision||0)+1,people,history:[...s.history,{minute:s.minute,mode:context.mode,targetId:context.targetId,input:str(input,3000),narrative:str(payload.narrative,5000),reactions}].slice(-40)});
++}
++export function encounterPrompt(w,g){
++ const a=w.divineExecution?.avatar,s=currentEncounter(w,g);
++ if(!a?.coordinates)return "";
++ return "[PLAYER PHYSICAL LOCATION] "+JSON.stringify({location:a.location,coordinates:a.coordinates,arrival:a.minute,scene:s?{minute:s.minute,environment:s.environment,people:s.people.map(p=>({id:p.id,name:p.name,activity:p.activity})),lastInteractions:s.history.slice(-3)}:null})+"\nNarrator only. The player stays at these coordinates until an explicit move. Other characters only know the location through actual observation or communication. Continue local people's independent activities; do not invent player actions.";
++}
+diff --git a/src/runtime/divineEncounter.test.js b/src/runtime/divineEncounter.test.js
+new file mode 100644
+index 0000000..c0ca96c
+--- /dev/null
++++ b/src/runtime/divineEncounter.test.js
+@@ -0,0 +1,42 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++import {setDivineIdentity,divineKnowledge} from "./divineWorld.js";
++import {applyDivinePlan,normalizeDivineExecution,divineExecutionPrompt} from "./divineExecution.js";
++import {normalizeSociety,actorPrompt} from "./divineSociety.js";
++import {encounterContext,applyEncounter,currentEncounter,interactionContext,applyInteraction,encounterPrompt} from "./divineEncounter.js";
++const g={gameDate:"2016-01-01",minuteOfDay:540,round:5},clock={date:g.gameDate,minuteOfDay:540,round:5};
++const initial=()=>applyDivinePlan({...setDivineIdentity({}),livingWorld:{enabled:true}}, {visibility:"secret",operations:[{op:"avatar.move",location:"California",coordinates:{lat:41.6993,lng:-122.804},country:"United States",fact:"降临"}]},clock,"move");
++const person=(name,handle)=>({id:"",name,handle,birthDate:"1985-01-01",profile:{biography:"Born nearby, works locally",occupation:"mechanic",goals:"repair truck"},personhood:{family_bonds:"family",ultimate_goal:"family home"},appearance:"work jacket",activity:"repairing truck",distanceM:15,direction:"west",noticed:"a passerby"});
++const geo={country:"United States",locality:"California"};
++const observe=w=>applyEncounter(w,g,encounterContext(w,g,geo),{environment:"roadside",people:[person("Alex","alex"),person("Pat","pat")]});
++test("local observation preserves positions, names and private evidence after serialization",()=>{
++ let w=observe(initial());w={...w,divineExecution:normalizeDivineExecution(JSON.parse(JSON.stringify(w.divineExecution)))};
++ const s=currentEncounter(w,g);assert.equal(s.current,true);assert.equal(s.people.length,2);assert.equal(s.people[0].distanceM,15);
++ const a=normalizeSociety(w.divineSociety).actors.find(a=>a.id===s.people[0].id);
++ assert.ok(a.memories.some(m=>m.text.includes("passerby")));assert.match(encounterPrompt(w,g),/41.6993/);assert.match(divineExecutionPrompt(w,g.gameDate),/California/);
++ const c=encounterContext(w,g,geo);w=applyEncounter(w,g,c,{environment:"roadside",people:[{...person("wrong name","wrong"),id:a.id}]});
++ assert.equal(currentEncounter(w,g).people[0].name,"Alex");assert.equal(normalizeSociety(w.divineSociety).actors.length,2);
++});
++test("direct talk and witnessed action are private, persistent, and only available to present actors",()=>{
++ let w=observe(initial()),s=currentEncounter(w,g),a=s.people[0].id,b=s.people[1].id;
++ let c=interactionContext(w,g,a,"talk");
++ w=applyInteraction(w,g,c,"Hello",{narrative:"Alex says hello.",reactions:[{id:a,observed:"heard Hello",reply:"Hello",activity:"looks up",salience:3}]});
++ let actors=normalizeSociety(w.divineSociety).actors;
++ assert.equal(actors.find(x=>x.id===a).conversation.length,2);assert.equal(actors.find(x=>x.id===b).conversation.length,0);
++ assert.ok(!actorPrompt(w,actors.find(x=>x.id===b),g.gameDate).includes("heard Hello"));
++ assert.throws(()=>applyInteraction(w,g,c,"duplicate",{narrative:"x",reactions:[]}));
++ c=interactionContext(w,g,"","action");
++ assert.throws(()=>applyInteraction(w,g,c,"gesture",{narrative:"x",reactions:[{id:"remote",observed:"x"}]}));
++ w=applyInteraction(w,g,c,"I raise my hand",{narrative:"Pat walks away.",reactions:[{id:b,observed:"raised hand",activity:"walks away",leaves:true,salience:6}]});
++ assert.throws(()=>interactionContext(w,g,b,"talk"));
++ assert.throws(()=>interactionContext(w,{...g,minuteOfDay:600,round:6},a,"talk"));
++ assert.equal(divineKnowledge(w.divineWorld,"public",g.gameDate).length,0);
++});
++test("uninhabited island stays empty and a new arrival invalidates previous scene",()=>{
++ let w=initial();w=applyDivinePlan(w,{visibility:"secret",operations:[{op:"asset.create",name:"Island",kind:"island",location:"Pacific",coordinates:{lat:0,lng:-145},areaKm2:200,properties:["无人岛"],fact:"island"},{op:"avatar.move",location:"Island",fact:"move"}]},clock,"island");
++ let c=encounterContext(w,g);assert.equal(c.emptyIsland,true);
++ assert.throws(()=>applyEncounter(w,g,c,{environment:"beach",people:[person("Alex","alex")]}));
++ w=applyEncounter(w,g,c,{environment:"beach",people:[]});assert.equal(currentEncounter(w,g).people.length,0);
++ w=applyDivinePlan(w,{visibility:"secret",operations:[{op:"avatar.move",location:"Island",fact:"move"}]},clock,"again");
++ assert.equal(currentEncounter(w,g).current,false);
++});
+diff --git a/src/runtime/divineExecution.js b/src/runtime/divineExecution.js
+index 4bfca5b..d79df3d 100644
+--- a/src/runtime/divineExecution.js
++++ b/src/runtime/divineExecution.js
+@@ -1,3 +1,4 @@
++import {normalizeEncounters} from "./divineEncounter.js";
+ import {moveAvatar} from "./divineAvatar.js";
+ import {isIslandAsset,islandAreaOf,materializeIsland} from "./divineGeography.js";
+ import {isGameDate,compareGameDates,addGameDays,diffGameDays,gameDateDayNumber} from "./gameDates.js";
+@@ -15,7 +16,7 @@ const active=(l,d)=>!l.revoked&&compareGameDates(l.start,d)<=0&&(!l.end||compare
+ const matches=(l,a)=>l.scope==="world"||(l.scope==="actor"&&l.target===a.id)||(l.scope==="country"&&l.target===a.country)||(l.scope==="location"&&l.target===a.location);
+ export function normalizeDivineExecution(raw){
+  const r=obj(raw);
+- return {version:1,assets:list(r.assets).filter(a=>a?.id&&a.name).map(a=>({...a,inventory:Object.fromEntries(Object.entries(obj(a.inventory)).filter(([k,v])=>safeKey(k)&&num(v))),links:list(a.links).filter(x=>typeof x==="string")})),laws:list(r.laws).filter(l=>l?.id&&date(l.start)&&traits.has(l.trait)),receipts:list(r.receipts).filter(x=>x?.id&&date(x.date)),avatar:obj(r.avatar),lastTick:date(r.lastTick)};
++ return {version:1,assets:list(r.assets).filter(a=>a?.id&&a.name).map(a=>({...a,inventory:Object.fromEntries(Object.entries(obj(a.inventory)).filter(([k,v])=>safeKey(k)&&num(v))),links:list(a.links).filter(x=>typeof x==="string")})),laws:list(r.laws).filter(l=>l?.id&&date(l.start)&&traits.has(l.trait)),receipts:list(r.receipts).filter(x=>x?.id&&date(x.date)),avatar:obj(r.avatar),encounters:normalizeEncounters(r.encounters),lastTick:date(r.lastTick)};
+ }
+ const get=w=>normalizeDivineExecution(structuredClone(w.divineExecution||{}));
+ export function advanceDivineExecution(world,day){
+@@ -70,7 +71,7 @@ export function applyDivinePlan(world,plan,clock,id,request=""){
+    if(patch.status==="dead"&&e.laws.some(l=>active(l,day)&&matches(l,a)&&["immortal","invulnerable"].includes(l.trait)))throw Error("当前人物受有效生命法则保护，请先撤销相应法则");
+    w=upsertSocietyActor(w,{...a,...patch,profile:{...a.profile,...profile}});
+   } else if(o.op==="avatar.move"){
+-   e.avatar=moveAvatar(e.avatar,o,e.assets,clock);
++   e.avatar=moveAvatar(e.avatar,{...o,arrivalId:key},e.assets,clock);
+   } else if(o.op==="asset.transfer"){
+    const a=e.assets.find(x=>x.id===o.target);if(!a||!str(o.owner))throw Error("物品或接收者无效");a.owner=str(o.owner,120);
+   } else if(o.op==="asset.link"){
+-- 
+2.53.0.windows.1
+
