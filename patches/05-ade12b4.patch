@@ -1,0 +1,203 @@
+From ade12b4cbd4a65c1b24fac492d89d011f3359bcd Mon Sep 17 00:00:00 2001
+From: YFmika-dot <326112643+YFmika-dot@users.noreply.github.com>
+Date: Fri, 27 Nov 2026 15:27:19 +0800
+Subject: [PATCH] feat: persistent divine avatar map position and manual
+ teleport
+
+---
+ src/Game/GameUI/DivineExecutionPanel.jsx |  5 +-
+ src/Game/Map/DivineAvatarLayer.jsx       | 59 ++++++++++++++++++++++++
+ src/Game/Map/MapScene.jsx                |  2 +
+ src/runtime/divineAvatar.js              | 21 +++++++++
+ src/runtime/divineAvatar.test.js         | 12 +++++
+ src/runtime/divineExecution.js           |  6 +--
+ 6 files changed, 101 insertions(+), 4 deletions(-)
+ create mode 100644 src/Game/Map/DivineAvatarLayer.jsx
+ create mode 100644 src/runtime/divineAvatar.js
+ create mode 100644 src/runtime/divineAvatar.test.js
+
+diff --git a/src/Game/GameUI/DivineExecutionPanel.jsx b/src/Game/GameUI/DivineExecutionPanel.jsx
+index baaf20b..ea7e65d 100644
+--- a/src/Game/GameUI/DivineExecutionPanel.jsx
++++ b/src/Game/GameUI/DivineExecutionPanel.jsx
+@@ -1,3 +1,5 @@
++import {avatarPositionLabel} from "../../runtime/divineAvatar.js";
++import {useRuntimeState} from "../../runtime/useRuntimeState.js";
+ import React,{useState,useEffect} from "react";
+ import {readWorldState,readGameData,mutateWorldState} from "../../runtime/gameState.js";
+ import {applyDivinePlan,parseDivinePlan,divineExecutionContext,PLAN_RULES} from "../../runtime/divineExecution.js";
+@@ -7,6 +9,7 @@ const field={width:"100%",padding:9,background:"#181923",color:"#eee",border:"1p
+ const opLabels={"asset.create":"创造实体","law.create":"建立法则","law.revoke":"撤销法则","actor.change":"改变人物","avatar.move":"化身移动","asset.transfer":"转移所有权","asset.link":"连接传送门","event.record":"记录神迹"};
+ const traitLabels={immortal:"永生",invulnerable:"无敌",healthy:"健康",ageless:"永葆青春",disaster_protection:"灾害保护",peace:"和平",climate_control:"气候调控"};
+ export default function DivineExecutionPanel({runBusy,busy}){
++ const liveAvatar=useRuntimeState("world",w=>w?.divineExecution?.avatar);
+  const [request,setRequest]=useState(""),[plan,setPlan]=useState(null),[ctx,setCtx]=useState(null),[receipt,setReceipt]=useState(""),[plannedDay,setPlannedDay]=useState("");
+  const load=async()=>{const [w,g]=await Promise.all([readWorldState({force:true}),readGameData({force:true})]);const day=g.gameDate||g.startDate;setCtx(divineExecutionContext(w,day));return {w,g,day}};
+  useEffect(()=>{load().catch(e=>setReceipt(e.message))},[]);
+@@ -23,6 +26,6 @@ export default function DivineExecutionPanel({runBusy,busy}){
+  {receipt&&<small>{receipt}</small>}
+  <details open><summary>持续神律（{ctx?.laws.length||0}）</summary>{ctx?.laws.map(l=><div key={l.id} style={{padding:7,borderBottom:"1px solid #444"}}><b>{l.name}</b> · {traitLabels[l.trait]||l.trait} · {l.target} · {l.active?"生效中":"已结束"}<div>{l.start} 至 {l.end||"永久"}</div>{l.active&&<button style={field} disabled={busy} onClick={()=>revoke(l.id)}>撤销</button>}</div>)}</details>
+  <details open><summary>神造物（{ctx?.assets.length||0}）</summary>{ctx?.assets.map(a=><div key={a.id} style={{padding:7,borderBottom:"1px solid #444"}}><b>{a.name}</b> · {a.location}{a.geometry&&<><small style={{display:"block"}}>地图面积：{a.areaKm2} km² · {a.coordinates.lat.toFixed(4)}°, {a.coordinates.lng.toFixed(4)}°</small><button style={field} onClick={()=>window.dispatchEvent(new CustomEvent("oh:focus-divine-island",{detail:a.id}))}>在地图上查看岛屿</button></>}<p>{a.description}</p>{a.geometry&&<details open><summary>外界发现进度</summary>{(a.discovery||[]).length?(a.discovery||[]).map(d=><div key={d.key} style={{margin:"5px 0"}}><b>{d.date} {String(Math.floor((d.minute%1440)/60)).padStart(2,"0")}:{String(d.minute%60).padStart(2,"0")}</b> · {d.observer==="public"?"公开消息":d.observer}<p>{d.account}</p></div>):<small>等待外界独立观测</small>}</details>}<small>所有者：{a.owner}；属性：{a.properties.join("、")}</small><p>库存：{Object.entries(a.inventory).map(([k,v])=>k+" "+v).join("；")||"空"}</p><small>每日产出：{Object.entries(a.dailyProduction||{}).map(([k,v])=>k+" "+v).join("；")}；连接：{a.links.map(id=>ctx.assets.find(x=>x.id===id)?.name||id).join("、")}</small></div>)}</details>
+- <small>化身位置：{ctx?.avatar?.location||"神明视角"}</small>
++ <small>化身位置：{avatarPositionLabel(liveAvatar)}</small>{liveAvatar?.coordinates&&<button style={field} onClick={()=>window.dispatchEvent(new Event("oh:focus-divine-avatar"))}>定位自己</button>}
+  </section>;
+ }
+diff --git a/src/Game/Map/DivineAvatarLayer.jsx b/src/Game/Map/DivineAvatarLayer.jsx
+new file mode 100644
+index 0000000..6ad898e
+--- /dev/null
++++ b/src/Game/Map/DivineAvatarLayer.jsx
+@@ -0,0 +1,59 @@
++import React,{useEffect,useState,useRef} from "react";
++import {Marker,useMap} from "react-map-gl/maplibre";
++import {useRuntimeState} from "../../runtime/useRuntimeState.js";
++import {readGameData,mutateWorldState} from "../../runtime/gameState.js";
++import {getLibraryState} from "../../runtime/library.js";
++import {isDivinePlayer} from "../../runtime/divinePlayer.js";
++import {applyDivinePlan} from "../../runtime/divineExecution.js";
++import {avatarPositionLabel,avatarPointLabel} from "../../runtime/divineAvatar.js";
++import {isSimulationBusy} from "../AI/simulationStatus.js";
++const empty=Object.freeze({});
++const avatarOf=w=>w?.divineExecution?.avatar||empty;
++const enabledOf=w=>w?.divineWorld?.enabled===true;
++const btn={background:"#192335",color:"#f1e8ff",border:"1px solid #73658f",borderRadius:5,padding:"5px 8px",cursor:"pointer",fontSize:12};
++export default function DivineAvatarLayer(){
++ const avatar=useRuntimeState("world",avatarOf),enabled=useRuntimeState("world",enabledOf),divine=useRuntimeState("game",isDivinePlayer);
++ const {current:map}=useMap();
++ const [picking,setPicking]=useState(false),[candidate,setCandidate]=useState(null),[busy,setBusy]=useState(false),[error,setError]=useState("");
++ const lock=useRef(false);
++ const focus=()=>{if(avatar?.coordinates&&map)map.flyTo({center:[avatar.coordinates.lng,avatar.coordinates.lat],zoom:Math.max(8,map.getZoom()),duration:900})};
++ useEffect(()=>{window.addEventListener("oh:focus-divine-avatar",focus);return()=>window.removeEventListener("oh:focus-divine-avatar",focus)},[map,avatar]);
++ useEffect(()=>{const reset=()=>{setPicking(false);setCandidate(null);setError("")};window.addEventListener("oh:active-game-changed",reset);return()=>window.removeEventListener("oh:active-game-changed",reset)},[]);
++ useEffect(()=>{
++  if(!map||!picking)return;
++  const canvas=map.getCanvas(),old=canvas.style.cursor;canvas.style.cursor="crosshair";
++  const pick=e=>{
++   const point={lat:e.lngLat.lat,lng:((e.lngLat.lng+180)%360+360)%360-180};
++   const layers=["divine-island-fill","custom-regions-fill","custom-regions-fill-far","regions-fill"].filter(id=>map.getLayer(id));
++   const hits=layers.length?map.queryRenderedFeatures(e.point,{layers}):[];
++   const prop=hits.find(f=>f.layer.id==="divine-island-fill")?.properties||hits[0]?.properties||{};
++   const name=prop.name||prop.NAME_1||prop.NAME||avatarPointLabel(point);
++   setCandidate({location:String(name),coordinates:point});setPicking(false);setError("");
++  };
++  map.once("click",pick);return()=>{map.off("click",pick);canvas.style.cursor=old};
++ },[map,picking]);
++ const move=async()=>{
++  if(!candidate||lock.current)return;lock.current=true;setBusy(true);setError("");
++  try{
++   if(isSimulationBusy())throw Error("请先完成世界推演");
++   const gid=getLibraryState().activeGameId,g=await readGameData({force:true});
++   if(!isDivinePlayer(g)||gid!==getLibraryState().activeGameId||isSimulationBusy())throw Error("请在神明存档中移动");
++   const clock={date:g.gameDate||g.startDate,round:g.round||1,minuteOfDay:g.minuteOfDay||0};
++   const p=candidate;await mutateWorldState(w=>applyDivinePlan(w,{location:p.location,visibility:"secret",operations:[{op:"avatar.move",...p,fact:"玩家化身瞬间移动至"+p.location}]},clock,crypto.randomUUID(),"地图选点降临"));
++   setCandidate(null);if(map)map.flyTo({center:[p.coordinates.lng,p.coordinates.lat],zoom:Math.max(8,map.getZoom()),duration:700});
++  }catch(e){setError(e.message)}finally{lock.current=false;setBusy(false)}
++ };
++ if(!enabled||!divine)return null;
++ return <>
++ {avatar?.coordinates&&<Marker longitude={avatar.coordinates.lng} latitude={avatar.coordinates.lat} anchor="top" offset={[0,8]}><button data-divine-avatar="true" title={avatarPositionLabel(avatar)} onClick={e=>{e.stopPropagation();focus()}} style={{...btn,background:"#352452",borderColor:"#e0c7ff",boxShadow:"0 0 9px #b69aff",fontWeight:700}}>✦ 我 · {avatar.location}</button></Marker>}
++ {candidate&&<Marker longitude={candidate.coordinates.lng} latitude={candidate.coordinates.lat} anchor="center"><span style={{color:"#f2df99",fontSize:28,textShadow:"0 0 4px #000"}}>⊕</span></Marker>}
++ <div data-avatar-controls="true" onClick={e=>e.stopPropagation()} style={{position:"absolute",bottom:92,left:12,zIndex:5,maxWidth:250,background:"#121a2be8",border:"1px solid #72638b",borderRadius:8,padding:8,color:"#f4eaff",display:"grid",gap:5,fontSize:12,boxShadow:"0 2px 8px #0006"}}>
++ <b>✦ 我的化身</b><span>{avatarPositionLabel(avatar)}</span>
++ {avatar?.coordinates&&<small>{avatar.coordinates.lat.toFixed(4)}°, {avatar.coordinates.lng.toFixed(4)}°</small>}
++ <div style={{display:"flex",gap:5,flexWrap:"wrap"}}><button style={btn} disabled={busy} onClick={()=>{setPicking(!picking);setCandidate(null)}}>{picking?"取消选点":"选择降临地点"}</button>{avatar?.coordinates&&<button style={btn} onClick={focus}>定位自己</button>}</div>
++ {picking&&<small>点击地图上的任意地点</small>}
++ {candidate&&<><span>目的地：{candidate.location}</span><div style={{display:"flex",gap:5}}><button style={btn} disabled={busy} onClick={move}>确认降临</button><button style={btn} disabled={busy} onClick={()=>setCandidate(null)}>取消</button></div></>}
++ {error&&<small style={{color:"#ffb4b4"}}>{error}</small>}
++ </div>
++ </>;
++}
+diff --git a/src/Game/Map/MapScene.jsx b/src/Game/Map/MapScene.jsx
+index ea6684a..e4b21d1 100644
+--- a/src/Game/Map/MapScene.jsx
++++ b/src/Game/Map/MapScene.jsx
+@@ -3,6 +3,7 @@ import React from "react";
+ import { useMap } from "react-map-gl/maplibre";
+ import Nations from "./Nations";
+ import Cities from "./Cities";
++import DivineAvatarLayer from "./DivineAvatarLayer.jsx";
+ import DivineIslandLayer from "./DivineIslandLayer.jsx";
+ import MarkersLayer from "./MarkersLayer.jsx";
+ import Units from "./Units";
+@@ -166,6 +167,7 @@ const MapScene = ({ isGlobe = false }) => {
+       <Cities />
+       <MarkersLayer />
+       <DivineIslandLayer />
++      <DivineAvatarLayer />
+       <WarRoomLayers />
+       <WarRoomMarks />
+       <FrontLayers />
+diff --git a/src/runtime/divineAvatar.js b/src/runtime/divineAvatar.js
+new file mode 100644
+index 0000000..b730345
+--- /dev/null
++++ b/src/runtime/divineAvatar.js
+@@ -0,0 +1,21 @@
++import {gameDateDayNumber} from "./gameDates.js";
++const clean=x=>String(x??"").trim().slice(0,180);
++export function avatarCoordinates(raw){
++ if(!raw||typeof raw.lat!=="number"||typeof raw.lng!=="number"||!Number.isFinite(raw.lat)||!Number.isFinite(raw.lng)||Math.abs(raw.lat)>90||Math.abs(raw.lng)>180)throw Error("化身坐标无效");
++ return {lat:raw.lat,lng:raw.lng};
++}
++export function moveAvatar(previous,operation,assets,clock){
++ const asset=operation.assetId?assets.find(a=>a.id===operation.assetId):assets.find(a=>a.name===operation.location);
++ if(operation.assetId&&!asset)throw Error("目的地资产不存在");
++ const location=clean(asset?.name||operation.location);
++ if(!location)throw Error("请指定化身目的地");
++ const coordinates=operation.coordinates||asset?.coordinates;
++ const point=coordinates?avatarCoordinates(coordinates):null;
++ const minute=gameDateDayNumber(clock.date)*1440+(Number(clock.minuteOfDay)||0);
++ const entry={location,coordinates:point,date:clock.date,minute,round:clock.round||1,assetId:asset?.id||"",mode:"embodied"};
++ return {...entry,history:[...(Array.isArray(previous?.history)?previous.history:[]),entry].slice(-100)};
++}
++export function avatarPositionLabel(a){
++ return a?.location||"神明视角 · 尚未降临";
++}
++export function avatarPointLabel(point){return "地图选点 "+point.lat.toFixed(4)+"°, "+point.lng.toFixed(4)+"°";}
+diff --git a/src/runtime/divineAvatar.test.js b/src/runtime/divineAvatar.test.js
+new file mode 100644
+index 0000000..adc2ad1
+--- /dev/null
++++ b/src/runtime/divineAvatar.test.js
+@@ -0,0 +1,12 @@
++import test from "node:test";
++import assert from "node:assert/strict";
++import {setDivineIdentity,divineKnowledge} from "./divineWorld.js";
++import {applyDivinePlan,advanceDivineExecution} from "./divineExecution.js";
++import {avatarPositionLabel} from "./divineAvatar.js";
++const clock={date:"2016-01-01",minuteOfDay:540,round:5};
++const island={id:"island",name:"太平洋中央岛",coordinates:{lat:0,lng:-145}};
++const initial=()=>({...setDivineIdentity({}),divineExecution:{assets:[island]}});
++const move=(w,op,id)=>applyDivinePlan(w,{visibility:"secret",operations:[{op:"avatar.move",fact:"化身移动",...op}]},clock,id);
++test("avatar remains independent and initial position is unselected",()=>{assert.equal(avatarPositionLabel(initial().divineExecution.avatar),"神明视角 · 尚未降临");});
++test("exact map point and time persist, subsequent move preserves history",()=>{let w=move(initial(),{location:island.name,coordinates:{lat:.01,lng:-144.99}},"a");let a=w.divineExecution.avatar;assert.deepEqual(a.coordinates,{lat:.01,lng:-144.99});assert.equal(a.minute%1440,540);assert.equal(a.assetId,island.id);assert.equal(divineKnowledge(w.divineWorld,"China",clock.date).length,0);w=advanceDivineExecution(JSON.parse(JSON.stringify(w)),"2016-01-01");w=move(w,{assetId:island.id},"b");assert.deepEqual(w.divineExecution.avatar.coordinates,island.coordinates);assert.equal(w.divineExecution.avatar.history.length,2);});
++test("invalid coordinate fails and a name-only move clears stale coordinates",()=>{let w=move(initial(),{assetId:island.id},"a");assert.throws(()=>move(w,{location:"X",coordinates:{lat:91,lng:0}},"bad"));assert.deepEqual(w.divineExecution.avatar.coordinates,island.coordinates);w=move(w,{location:"Rome"},"b");assert.equal(w.divineExecution.avatar.coordinates,null);assert.equal(w.divineExecution.avatar.location,"Rome");});
+diff --git a/src/runtime/divineExecution.js b/src/runtime/divineExecution.js
+index 10de9e3..4bfca5b 100644
+--- a/src/runtime/divineExecution.js
++++ b/src/runtime/divineExecution.js
+@@ -1,3 +1,4 @@
++import {moveAvatar} from "./divineAvatar.js";
+ import {isIslandAsset,islandAreaOf,materializeIsland} from "./divineGeography.js";
+ import {isGameDate,compareGameDates,addGameDays,diffGameDays,gameDateDayNumber} from "./gameDates.js";
+ import {enactDivinePower} from "./divineWorld.js";
+@@ -69,8 +70,7 @@ export function applyDivinePlan(world,plan,clock,id,request=""){
+    if(patch.status==="dead"&&e.laws.some(l=>active(l,day)&&matches(l,a)&&["immortal","invulnerable"].includes(l.trait)))throw Error("当前人物受有效生命法则保护，请先撤销相应法则");
+    w=upsertSocietyActor(w,{...a,...patch,profile:{...a.profile,...profile}});
+   } else if(o.op==="avatar.move"){
+-   if(!str(o.location))throw Error("请指定化身目的地");
+-   e.avatar={...e.avatar,location:str(o.location,180),date:day};
++   e.avatar=moveAvatar(e.avatar,o,e.assets,clock);
+   } else if(o.op==="asset.transfer"){
+    const a=e.assets.find(x=>x.id===o.target);if(!a||!str(o.owner))throw Error("物品或接收者无效");a.owner=str(o.owner,120);
+   } else if(o.op==="asset.link"){
+@@ -104,5 +104,5 @@ asset.create: name,location,kind,owner,properties(字符串数组),coordinates(
+ law.create: name,scope(world/actor/country/location),target(人物用ID),trait(immortal/invulnerable/healthy/ageless/disaster_protection/peace/climate_control),days(可选，永久省略)；
+ law.revoke: target(法则ID)；
+ actor.change: target(人物或组织ID),patch(location/status/activity/profile，profile可改变beliefs/personality/values/goals等)；
+-avatar.move: location；asset.transfer: target(资产ID),owner；asset.link: target,destination(资产ID或名称)；
++avatar.move: location,coordinates({lat,lng}，地图中的地点经纬度),assetId(可选，已有神造物ID)；asset.transfer: target(资产ID),owner；asset.link: target,destination(资产ID或名称)；
+ event.record: target,fact（其他神迹作为事实记录，由后续AI推演）。最多20项，禁止新增玩家未要求的行动。若涉及原生地图领土变更或国家制度，先记录事实，保留准确范围。需要确认的内容仅在预览中列出。明确公开神迹才设public，有指定目击者设witnessed，否则secret。`;
+-- 
+2.53.0.windows.1
+
